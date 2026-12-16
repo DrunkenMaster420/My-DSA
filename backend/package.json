@@ -1,0 +1,13 @@
+{
+  "name": "dsa-mastery-300-backend",
+  "version": "1.0.0",
+  "description": "Node.js + Express REST API & Sandboxed Runner for DSA Mastery 300+",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.0",
+    "cors": "^2.8.5"
+  }
+}
