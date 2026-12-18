@@ -318,10 +318,10 @@
           <div class="px-3.5 py-2.5 border-b border-slate-800 bg-obsidian-950/70 flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               <select id="ide-lang" class="px-2.5 py-1 rounded-lg bg-obsidian-900 border border-slate-700 text-xs font-medium text-slate-200">
-                <option value="javascript">JavaScript (Live Browser Runner)</option>
-                <option value="python">Python 3 (Template / Reference)</option>
-                <option value="cpp">C++ 17 (Template / Reference)</option>
-                <option value="java">Java 17 (Template / Reference)</option>
+                <option value="javascript">JavaScript (Live Browser Sandbox)</option>
+                <option value="python">Python 3 (Live WebAssembly Runner)</option>
+                <option value="java">Java (Live Cloud Compiler)</option>
+                <option value="cpp">C++ 17 (Live Cloud Compiler)</option>
               </select>
               <button id="btn-reset-code" class="px-2.5 py-1 rounded-lg bg-obsidian-900 hover:bg-obsidian-800 border border-slate-700 text-xs text-slate-300">Reset</button>
             </div>
@@ -368,7 +368,7 @@
     // =========================================================================
     // STATE MANAGEMENT (with safe localStorage wrapper)
     // =========================================================================
-    const STORAGE_KEY = 'dsa_mastery_300_state_v1';
+    const STORAGE_KEY = 'dsa_mastery_300_state_v2';
     function loadSaved() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
@@ -388,7 +388,7 @@
     }
 
     const saved = loadSaved();
-    const initialSolved = new Set(saved.solved || QUESTIONS.filter(q => q.done).map(q => q.id));
+    const initialSolved = new Set(saved.solved || []);
 
     const state = {
       view: 'dashboard',
@@ -1180,17 +1180,48 @@
         (rev ? 'bg-rose-500/20 border-rose-400/50 text-rose-300' : 'bg-obsidian-900 border-slate-700 text-slate-300 hover:border-rose-400');
     }
 
+    function buildStarterStub(q, lang) {
+      const src = (q.solutions && q.solutions[lang]) || q.starterJS || '';
+      const firstLine = src.split('\n').find(l => l.trim() && !l.trim().startsWith('from ') && !l.trim().startsWith('import ')) || '';
+
+      if (lang === 'python') {
+        const sig = firstLine.trim().endsWith(':') ? firstLine.trim() : `def ${q.fnName}(*args):`;
+        return `${sig}\n    # Write your solution here\n    pass\n`;
+      }
+      if (lang === 'javascript') {
+        const sig = firstLine.includes('{') ? firstLine.trim() : `function ${q.fnName}() {`;
+        return `${sig}\n  // Write your solution here\n  \n}\n`;
+      }
+      if (lang === 'java') {
+        if (firstLine.includes('class ')) {
+          return `${firstLine.trim()}\n    // Implement required constructor and methods here\n}\n`;
+        }
+        const sig = firstLine.includes('{') ? firstLine.trim() : `public int ${q.fnName}() {`;
+        const ret = /\bboolean\b/.test(sig) ? 'return false;'
+          : /\b(int|long|double|float)\s+\w+\s*\(/.test(sig) ? 'return 0;'
+          : /\bvoid\b/.test(sig) ? ''
+          : 'return null;';
+        return `${sig}\n    // Write your solution here\n    ${ret}\n}\n`;
+      }
+      if (lang === 'cpp') {
+        if (firstLine.includes('class ')) {
+          return `${firstLine.trim()}\npublic:\n    // Implement required constructor and methods here\n};\n`;
+        }
+        const sig = firstLine.includes('{') ? firstLine.trim() : `int ${q.fnName}() {`;
+        const ret = /\bbool\b/.test(sig) ? 'return false;'
+          : /\b(int|long|double|float)\s+\w+\s*\(/.test(sig) ? 'return 0;'
+          : /\bvoid\b/.test(sig) ? ''
+          : 'return {};';
+        return `${sig}\n    // Write your solution here\n    ${ret}\n}\n`;
+      }
+      return '';
+    }
+
     function loadEditorCode() {
       const q = getRichQuestion(Q_BY_ID.get(state.activeQid));
       const key = `${q.id}_${state.activeLang}`;
       const editor = document.getElementById('ide-editor');
-      if (state.code[key]) {
-        editor.value = state.code[key];
-      } else if (state.activeLang === 'javascript') {
-        editor.value = q.starterJS;
-      } else {
-        editor.value = q.solutions[state.activeLang];
-      }
+      editor.value = state.code[key] !== undefined ? state.code[key] : buildStarterStub(q, state.activeLang);
     }
 
     function renderIDELeft() {
@@ -1399,18 +1430,235 @@
       return JSON.stringify(a) === JSON.stringify(b);
     }
 
-    function runUserCode(isSubmit) {
+    let pyodidePromise = null;
+    async function getPyodideRuntime(consoleEl, metaEl) {
+      if (!pyodidePromise) {
+        metaEl.textContent = 'Loading Python WASM...';
+        consoleEl.innerHTML = '<div class="text-indigo-300">Loading Python 3 WebAssembly runtime (first run takes ~3–5 seconds, then instant)...</div>';
+        pyodidePromise = new Promise((resolve, reject) => {
+          const s = document.createElement('script');
+          s.src = 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js';
+          s.onload = async () => {
+            try {
+              const py = await window.loadPyodide({ indexURL: 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/' });
+              resolve(py);
+            } catch (err) { reject(err); }
+          };
+          s.onerror = () => reject(new Error('Could not load Pyodide CDN'));
+          document.head.appendChild(s);
+        });
+      }
+      return pyodidePromise;
+    }
+
+    async function runPythonTests(q, code, isSubmit, consoleEl, metaEl) {
+      try {
+        const py = await getPyodideRuntime(consoleEl, metaEl);
+        const t0 = performance.now();
+        py.globals.set('__user_code__', code);
+        py.globals.set('__fn_name__', q.fnName);
+        py.globals.set('__tests_json__', JSON.stringify(q.tests));
+        const raw = await py.runPythonAsync(`
+import json, io, contextlib, copy
+_buf = io.StringIO()
+_ns = {}
+_out = {"results": [], "logs": [], "error": None}
+try:
+    with contextlib.redirect_stdout(_buf):
+        exec(__user_code__, _ns)
+        fn = _ns.get(__fn_name__)
+        if fn is None:
+            _out["error"] = f"Expected Python function named '{__fn_name__}'. Keep the starter function name intact."
+        else:
+            for tc in json.loads(__tests_json__):
+                args = copy.deepcopy(tc["args"])
+                actual = fn(*args)
+                exp = tc["expected"]
+                _out["results"].append({"args": tc["args"], "expected": exp, "actual": actual, "pass": actual == exp})
+except Exception as e:
+    _out["error"] = f"{type(e).__name__}: {e}"
+_out["logs"] = [line for line in _buf.getvalue().splitlines() if line.strip()]
+json.dumps(_out)
+`);
+        const res = JSON.parse(raw);
+        if (res.error) {
+          metaEl.textContent = 'Python Error';
+          consoleEl.innerHTML = `<div class="text-rose-400 font-semibold">${escapeHtml(res.error)}</div>`;
+          return;
+        }
+        const ms = (performance.now() - t0).toFixed(2);
+        let passed = 0;
+        const rows = res.results.map((r, i) => {
+          if (r.pass) passed++;
+          return `
+            <div class="p-2 rounded-lg border ${r.pass ? 'bg-emerald-950/30 border-emerald-500/30' : 'bg-rose-950/30 border-rose-500/30'}">
+              <div class="flex items-center justify-between">
+                <span class="font-bold ${r.pass ? 'text-emerald-300' : 'text-rose-300'}">${r.pass ? 'PASS' : 'FAIL'} · Case ${i + 1}</span>
+                <span class="text-slate-400">Input: ${escapeHtml(JSON.stringify(r.args))}</span>
+              </div>
+              <div class="mt-1 text-slate-300">Expected: <span class="text-emerald-300">${escapeHtml(JSON.stringify(r.expected))}</span> · Actual: <span class="${r.pass ? 'text-emerald-300' : 'text-rose-300'}">${escapeHtml(JSON.stringify(r.actual))}</span></div>
+            </div>
+          `;
+        });
+        metaEl.textContent = `Python 3 · ${passed}/${res.results.length} Passed · ${ms} ms`;
+        consoleEl.innerHTML = `<div class="space-y-2">${rows.join('')}</div>` +
+          (res.logs.length ? `<div class="mt-2 pt-2 border-t border-slate-800 text-sky-300">stdout: ${escapeHtml(res.logs.join(' | '))}</div>` : '');
+        if (isSubmit && passed === res.results.length) {
+          state.solved.add(q.id); saveState(); updateGlobalCounters(); renderIDEHeader();
+          showToast(`All ${passed} Python tests passed! #${q.id} marked as Mastered!`);
+        }
+      } catch (err) {
+        metaEl.textContent = 'Runtime Error';
+        consoleEl.innerHTML = `<div class="text-rose-400">Python runner error: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    function toJavaArg(val, type) {
+      const t = (type || '').trim();
+      if (t.includes('char[][]')) return 'new char[][]' + JSON.stringify(val).replace(/\[/g, '{').replace(/\]/g, '}').replace(/"/g, "'");
+      if (t.includes('int[][]')) return 'new int[][]' + JSON.stringify(val).replace(/\[/g, '{').replace(/\]/g, '}');
+      if (t.includes('String[]')) return 'new String[]' + JSON.stringify(val).replace(/\[/g, '{').replace(/\]/g, '}');
+      if (t.includes('int[]')) return 'new int[]' + JSON.stringify(val).replace(/\[/g, '{').replace(/\]/g, '}');
+      if (typeof val === 'string') return JSON.stringify(val);
+      return String(val);
+    }
+
+    function toCppDecl(val, type, name) {
+      const t = (type || '').replace(/&/g, '').replace(/\bconst\b/g, '').trim();
+      if (t.includes('vector<vector<char>>')) return `vector<vector<char>> ${name} = ${JSON.stringify(val).replace(/\[/g, '{').replace(/\]/g, '}').replace(/"/g, "'")};`;
+      if (t.includes('vector<vector<int>>')) return `vector<vector<int>> ${name} = ${JSON.stringify(val).replace(/\[/g, '{').replace(/\]/g, '}')};`;
+      if (t.includes('vector<string>')) return `vector<string> ${name} = ${JSON.stringify(val).replace(/\[/g, '{').replace(/\]/g, '}')};`;
+      if (t.includes('vector<int>')) return `vector<int> ${name} = ${JSON.stringify(val).replace(/\[/g, '{').replace(/\]/g, '}')};`;
+      if (t.includes('string')) return `string ${name} = ${JSON.stringify(val)};`;
+      return `auto ${name} = ${JSON.stringify(val)};`;
+    }
+
+    function normalizeOut(s) {
+      return String(s).replace(/\s+/g, '').replace(/true/gi, 'true').replace(/false/gi, 'false');
+    }
+
+    async function runCloudCompiler(lang, q, code, isSubmit, consoleEl, metaEl) {
+      metaEl.textContent = `Running ${lang.toUpperCase()} tests...`;
+      consoleEl.innerHTML = `<div class="text-indigo-300">Compiling & running ${q.tests.length} test case(s) in ${lang.toUpperCase()}...</div>`;
+      const compiler = lang === 'java' ? 'openjdk-jdk-22+36' : 'gcc-head';
+      let fullSource = code;
+      let hasHarness = false;
+
+      if (lang === 'java' && !/public\s+static\s+void\s+main/.test(code)) {
+        const sig = code.match(new RegExp(`([\\w<>\\[\\]]+)\\s+${q.fnName}\\s*\\(([^)]*)\\)`));
+        if (sig && !/\bclass\s+\w+/.test(code)) {
+          hasHarness = true;
+          const paramTypes = sig[2].split(',').map(p => p.trim().split(/\s+/).slice(0, -1).join(' '));
+          const calls = q.tests.map((tc, idx) => {
+            const args = tc.args.map((a, i) => toJavaArg(a, paramTypes[i])).join(', ');
+            return `    System.out.println("__CASE_${idx}__=" + __fmt(sol.${q.fnName}(${args})));`;
+          }).join('\n');
+          fullSource = `import java.util.*;\npublic class prog {\n${code}\n  static String __fmt(Object o) {\n    if (o == null) return "null";\n    if (o instanceof int[]) return Arrays.toString((int[]) o);\n    if (o instanceof double[]) return Arrays.toString((double[]) o);\n    if (o instanceof Object[]) return Arrays.deepToString((Object[]) o);\n    return String.valueOf(o);\n  }\n  public static void main(String[] args) {\n    prog sol = new prog();\n${calls}\n  }\n}`;
+        } else if (!/\bclass\s+\w+/.test(code)) {
+          fullSource = `import java.util.*;\npublic class prog {\n${code}\n  public static void main(String[] args) {}\n}`;
+        } else {
+          fullSource = `import java.util.*;\n${code}\nclass Main { public static void main(String[] args) { System.out.println("Class compiled cleanly."); } }`;
+        }
+      } else if (lang === 'cpp' && !/\bint\s+main\s*\(/.test(code)) {
+        const sig = code.match(new RegExp(`([\\w<>:\\s*&]+?)\\s+${q.fnName}\\s*\\(([^)]*)\\)`));
+        if (sig && !/\bclass\s+\w+/.test(code)) {
+          hasHarness = true;
+          const paramTypes = sig[2].split(',').map(p => p.trim().replace(/\s+\w+$/, ''));
+          const calls = q.tests.map((tc, idx) => {
+            const decls = tc.args.map((a, i) => '  ' + toCppDecl(a, paramTypes[i], `a_${idx}_${i}`)).join('\n');
+            const argNames = tc.args.map((_, i) => `a_${idx}_${i}`).join(', ');
+            return `${decls}\n  cout << "__CASE_${idx}__="; __print(${q.fnName}(${argNames})); cout << "\\n";`;
+          }).join('\n');
+          fullSource = `#include <bits/stdc++.h>\nusing namespace std;\ntemplate<typename T> void __print(const T& x) { cout << x; }\nvoid __print(bool x) { cout << (x ? "true" : "false"); }\nvoid __print(const string& s) { cout << '"' << s << '"'; }\ntemplate<typename T> void __print(const vector<T>& v) { cout << "["; for (size_t i=0;i<v.size();++i){ if(i) cout<<","; __print(v[i]); } cout << "]"; }\n${code}\nint main() {\n${calls}\n  return 0;\n}`;
+        } else {
+          fullSource = `#include <bits/stdc++.h>\nusing namespace std;\n${code}\nint main() { cout << "Compiled cleanly." << endl; return 0; }`;
+        }
+      }
+
+      try {
+        const t0 = performance.now();
+        const resp = await fetch('https://wandbox.org/api/compile.json', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ compiler, code: fullSource, options: lang === 'cpp' ? 'warning,gnu++17' : '' })
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        const ms = (performance.now() - t0).toFixed(0);
+        const ok = String(data.status) === '0';
+        const compErr = data.compiler_error || data.compiler_message || '';
+        const progOut = data.program_output || data.program_message || '';
+        const progErr = data.program_error || '';
+
+        if (ok && hasHarness) {
+          const lines = progOut.split(/\r?\n/);
+          const caseVals = {};
+          const extraLogs = [];
+          for (const ln of lines) {
+            const m = ln.match(/^__CASE_(\d+)__=(.*)$/);
+            if (m) caseVals[Number(m[1])] = m[2].trim();
+            else if (ln.trim()) extraLogs.push(ln);
+          }
+          let passed = 0;
+          const rows = q.tests.map((tc, i) => {
+            const actualStr = caseVals[i] ?? '(no output)';
+            const expStr = JSON.stringify(tc.expected);
+            const pass = normalizeOut(actualStr) === normalizeOut(expStr) ||
+              (typeof tc.expected === 'number' && Number(actualStr) === tc.expected) ||
+              (Array.isArray(tc.expected) && Array.isArray(tc.expected[0]) && normalizeOut(actualStr).replace(/"/g,'') === normalizeOut(expStr).replace(/"/g,''));
+            if (pass) passed++;
+            return `
+              <div class="p-2 rounded-lg border ${pass ? 'bg-emerald-950/30 border-emerald-500/30' : 'bg-rose-950/30 border-rose-500/30'}">
+                <div class="flex items-center justify-between">
+                  <span class="font-bold ${pass ? 'text-emerald-300' : 'text-rose-300'}">${pass ? 'PASS' : 'FAIL'} · Case ${i + 1}</span>
+                  <span class="text-slate-400">Input: ${escapeHtml(JSON.stringify(tc.args))}</span>
+                </div>
+                <div class="mt-1 text-slate-300">Expected: <span class="text-emerald-300">${escapeHtml(expStr)}</span> · Actual: <span class="${pass ? 'text-emerald-300' : 'text-rose-300'}">${escapeHtml(actualStr)}</span></div>
+              </div>
+            `;
+          });
+          metaEl.textContent = `${lang.toUpperCase()} · ${passed}/${q.tests.length} Passed · ${ms} ms`;
+          consoleEl.innerHTML = `<div class="space-y-2">${rows.join('')}</div>` +
+            (extraLogs.length ? `<div class="mt-2 pt-2 border-t border-slate-800 text-sky-300">stdout: ${escapeHtml(extraLogs.join(' | '))}</div>` : '');
+          if (isSubmit && passed === q.tests.length) {
+            state.solved.add(q.id); saveState(); updateGlobalCounters(); renderIDEHeader();
+            showToast(`All ${passed} ${lang.toUpperCase()} tests passed! #${q.id} marked as Mastered!`);
+          }
+          return;
+        }
+
+        metaEl.textContent = `${lang.toUpperCase()} · Exit ${data.status ?? '?'} · ${ms} ms`;
+        consoleEl.innerHTML = `
+          <div class="space-y-2">
+            <div class="p-2 rounded-lg border ${ok ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-300' : 'bg-rose-950/30 border-rose-500/30 text-rose-300'} font-bold">
+              ${ok ? 'Compiled & Executed Successfully' : 'Compilation / Runtime Error'}
+            </div>
+            ${progOut ? `<pre class="text-slate-200 whitespace-pre-wrap">${escapeHtml(progOut)}</pre>` : ''}
+            ${compErr ? `<pre class="text-rose-300 whitespace-pre-wrap">${escapeHtml(compErr)}</pre>` : ''}
+            ${progErr ? `<pre class="text-amber-300 whitespace-pre-wrap">${escapeHtml(progErr)}</pre>` : ''}
+          </div>
+        `;
+      } catch (err) {
+        metaEl.textContent = 'Compiler Unavailable';
+        consoleEl.innerHTML = `<div class="text-amber-300">Could not reach cloud compiler (${escapeHtml(err.message)}). You can still run JavaScript or Python 3 directly in the browser.</div>`;
+      }
+    }
+
+    async function runUserCode(isSubmit) {
       const q = getRichQuestion(Q_BY_ID.get(state.activeQid));
       const consoleEl = document.getElementById('ide-console');
       const metaEl = document.getElementById('ide-exec-meta');
+      const code = document.getElementById('ide-editor').value;
 
-      if (state.activeLang !== 'javascript') {
-        metaEl.textContent = 'Reference Language Mode';
-        consoleEl.innerHTML = `<div class="text-amber-300">Live in-browser execution runs JavaScript. Switch the language selector to <b>JavaScript (Live Browser Runner)</b> to execute test cases directly here, or run the included Node.js/Express backend locally for multi-language execution.</div>`;
+      if (state.activeLang === 'python') {
+        await runPythonTests(q, code, isSubmit, consoleEl, metaEl);
+        return;
+      }
+      if (state.activeLang === 'java' || state.activeLang === 'cpp') {
+        await runCloudCompiler(state.activeLang, q, code, isSubmit, consoleEl, metaEl);
         return;
       }
 
-      const code = document.getElementById('ide-editor').value;
       const logs = [];
       const customConsole = { log: (...a) => logs.push(a.map(x => typeof x === 'object' ? JSON.stringify(x) : String(x)).join(' ')) };
 
